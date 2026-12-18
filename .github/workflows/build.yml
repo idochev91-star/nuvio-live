@@ -103,7 +103,9 @@ jobs:
 
       - name: Apply overlay
         if: steps.up.outputs.skip != 'true'
-        run: python3 -I overlay-repo/scripts/apply_overlay.py nuvio "${{ github.run_number }}" "${GITHUB_REPOSITORY}"
+        run: |
+          set -o pipefail
+          python3 -I overlay-repo/scripts/apply_overlay.py nuvio "${{ github.run_number }}" "${GITHUB_REPOSITORY}" 2>&1 | tee -a "$GITHUB_WORKSPACE/ci.log"
 
       - name: Build properties
         if: steps.up.outputs.skip != 'true'
@@ -151,7 +153,9 @@ jobs:
       - name: Build APKs
         if: steps.up.outputs.skip != 'true'
         working-directory: nuvio
-        run: ./gradlew :app:assembleFullRelease --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleFullRelease --console=plain 2>&1 | tee -a "$GITHUB_WORKSPACE/ci.log"
 
       - name: Publish release
         if: steps.up.outputs.skip != 'true'
@@ -179,10 +183,17 @@ jobs:
           gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[5:][].tagName' |
             while read -r t; do gh release delete "$t" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes; done
 
-      - name: Upload build log on failure
+      - name: Save the failure log to the ci-logs branch
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-reports
-          path: nuvio/app/build/reports
-          if-no-files-found: ignore
+        run: |
+          [ -f ci.log ] || echo "No build log (failed before the build started)." > ci.log
+          cd overlay-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin ci-logs 2>/dev/null && git switch -q ci-logs 2>/dev/null || git switch -q --orphan ci-logs
+          git rm -rq --cached . 2>/dev/null || true
+          { echo "run ${{ github.run_number }} ($(date -u)) Nuvio ${{ steps.up.outputs.tag }}"; echo;
+            grep -nE "^e: |error:|FAILURE|What went wrong|::error" "$GITHUB_WORKSPACE/ci.log" | head -200; echo; echo "----- tail -----";
+            tail -400 "$GITHUB_WORKSPACE/ci.log"; } > last-failure.log
+          git add last-failure.log
+          git commit -qm "Build ${{ github.run_number }} failed" && git push -q origin ci-logs

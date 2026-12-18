@@ -1,0 +1,11 @@
+{
+  "domain": "nuvio_live",
+  "name": "Nuvio Live",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/idochev91-star/nuvio-live",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "0.1.0"
+}

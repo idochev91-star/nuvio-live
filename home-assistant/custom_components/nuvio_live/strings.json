@@ -1,0 +1,32 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Nuvio Live hub",
+        "description": "The hub runs on your NAS. The token is HUB_TOKEN in settings.env.",
+        "data": {"hub_url": "Hub address", "token": "Hub token"}
+      },
+      "reauth_confirm": {
+        "title": "New hub token",
+        "data": {"token": "Hub token"}
+      }
+    },
+    "error": {
+      "cannot_connect": "Can't reach the hub at that address.",
+      "invalid_auth": "The hub rejected that token."
+    },
+    "abort": {
+      "already_configured": "This hub is already set up.",
+      "reauth_successful": "Token updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Link each TV",
+        "description": "Pick each TV's Android TV Remote media player. Home Assistant uses it to wake the TV, open Nuvio Live, and for pause and volume."
+      }
+    },
+    "abort": {"no_tvs": "No TVs yet. Open Nuvio Live on a TV and set the hub address under Live TV ⚙, then try again."}
+  }
+}
