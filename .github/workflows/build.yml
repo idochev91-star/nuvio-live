@@ -1,0 +1,188 @@
+name: Build Nuvio Live
+
+# Builds the newest official Nuvio release with the Live TV overlay on top, signs it with
+# this repo's own key, and publishes it as a GitHub release so the app's updater finds it.
+#   - on every push to main (overlay changes)
+#   - daily, but only if Nuvio has published a new release since our last build
+#   - by hand: Actions -> Build Nuvio Live -> Run workflow
+
+on:
+  push:
+    branches: [main]
+    paths: ["overlay/**", "scripts/**", ".github/workflows/build.yml"]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Nuvio tag to build (blank = newest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-nuvio-live
+  cancel-in-progress: false
+
+jobs:
+  hub-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install aiohttp async-timeout
+      - run: python -I hub/tests/test_hub.py
+
+  build:
+    needs: hub-tests
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+    steps:
+      - name: Check out overlay
+        uses: actions/checkout@v4
+        with:
+          path: overlay-repo
+
+      - name: Pick the Nuvio release to build
+        id: up
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.upstream_tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/NuvioMedia/NuvioTV/releases --jq '[.[] | select(.draft | not)][0].tag_name')
+          fi
+          overlay=$(git -C overlay-repo rev-parse --short HEAD)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "overlay=$overlay" >> "$GITHUB_OUTPUT"
+          last=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '.[0].body // ""' 2>/dev/null || true)
+          if [ "${{ github.event_name }}" = "schedule" ] && printf '%s' "$last" | grep -q "upstream=$tag "; then
+            echo "Nuvio $tag already built - nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Building Nuvio $tag + overlay $overlay"
+
+      - name: Signing key
+        if: steps.up.outputs.skip != 'true'
+        working-directory: overlay-repo
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Add a repository secret named KEYSTORE_PASSWORD (Settings -> Secrets and variables -> Actions). Any long random password; it protects the signing key."
+            exit 1
+          fi
+          if [ ! -f signing/nuvio-live.p12 ]; then
+            # First build: create the key once and keep it (password-protected) in the repo,
+            # so every later build is signed the same way and installs as an update.
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/nuvio-live.p12 -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -alias nuvio-live \
+              -dname "CN=Nuvio Live" -keyalg RSA -keysize 4096 -validity 36500
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing/nuvio-live.p12
+            git commit -m "Add signing key (password-protected)"
+            git push
+          fi
+          keytool -list -keystore signing/nuvio-live.p12 -storepass "$KEYSTORE_PASSWORD" >/dev/null
+
+      - name: Check out Nuvio ${{ steps.up.outputs.tag }}
+        if: steps.up.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: NuvioMedia/NuvioTV
+          ref: ${{ steps.up.outputs.tag }}
+          path: nuvio
+
+      - name: Apply overlay
+        if: steps.up.outputs.skip != 'true'
+        run: python3 -I overlay-repo/scripts/apply_overlay.py nuvio "${{ github.run_number }}" "${GITHUB_REPOSITORY}"
+
+      - name: Build properties
+        if: steps.up.outputs.skip != 'true'
+        working-directory: nuvio
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          EXTRA_PROPERTIES: ${{ secrets.EXTRA_PROPERTIES }}
+        run: |
+          set -euo pipefail
+          {
+            echo "NUVIO_RELEASE_KEY_ALIAS=nuvio-live"
+            echo "NUVIO_RELEASE_KEY_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "NUVIO_RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+            # Nuvio accounts/sync need the official backend keys, which only the Nuvio team has.
+            echo "NUVIO_SUPABASE_URL=https://offline.invalid"
+            echo "NUVIO_SUPABASE_ANON_KEY=offline"
+            echo "DOVI_NATIVE_ENABLED=true"
+            echo "DOVI_EXTRACTOR_HOOK_READY=true"
+            echo "DOVI_ENABLE_REAL_LINK=true"
+            echo "DOVI_LIBDOVI_PREBUILT_ROOT=DV7/libdovi"
+            [ -n "${TMDB_API_KEY:-}" ] && echo "TMDB_API_KEY=$TMDB_API_KEY"
+            [ -n "${EXTRA_PROPERTIES:-}" ] && printf '%s\n' "$EXTRA_PROPERTIES"
+          } > local.properties
+          touch local.dev.properties
+          echo "NUVIO_RELEASE_STORE_FILE=$GITHUB_WORKSPACE/overlay-repo/signing/nuvio-live.p12" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        if: steps.up.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.up.outputs.skip != 'true'
+
+      - name: Usenet sidecars
+        if: steps.up.outputs.skip != 'true'
+        working-directory: nuvio
+        run: |
+          if [ -f native/usenet/scripts/fetch_prebuilts.py ]; then
+            python3 native/usenet/scripts/fetch_prebuilts.py
+            python3 native/usenet/scripts/check_prebuilts.py
+          fi
+
+      - name: Build APKs
+        if: steps.up.outputs.skip != 'true'
+        working-directory: nuvio
+        run: ./gradlew :app:assembleFullRelease --stacktrace
+
+      - name: Publish release
+        if: steps.up.outputs.skip != 'true'
+        working-directory: nuvio
+        run: |
+          set -euo pipefail
+          version=$(sed -n 1p nuvio-live-version.txt)
+          mkdir -p ../out
+          for f in app/build/outputs/apk/full/release/*.apk; do
+            cp "$f" "../out/nuvio-live-${version}-$(basename "$f" | sed -E 's/^app-full-//; s/-release//')"
+          done
+          ls -la ../out
+          notes="Nuvio ${{ steps.up.outputs.tag }} with Live TV and Home Assistant control.
+
+          On a Shield or Google TV, install the **universal** APK, or let the app update itself.
+
+          <!-- upstream=${{ steps.up.outputs.tag }} overlay=${{ steps.up.outputs.overlay }} -->"
+          gh release create "v${version}" ../out/*.apk \
+            --repo "${GITHUB_REPOSITORY}" --target "$(git -C ../overlay-repo rev-parse HEAD)" \
+            --title "Nuvio Live ${version}" --notes "$notes" --prerelease
+
+      - name: Keep the last 5 releases
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[5:][].tagName' |
+            while read -r t; do gh release delete "$t" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes; done
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: nuvio/app/build/reports
+          if-no-files-found: ignore
